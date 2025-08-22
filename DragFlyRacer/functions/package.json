@@ -1,0 +1,20 @@
+{
+  "name": "dragflyracer-functions",
+  "private": true,
+  "type": "commonjs",
+  "engines": { "node": "20" },
+  "scripts": {
+    "lint": "eslint . || echo 'eslint not configured'",
+    "test": "jest --runInBand",
+    "build": "tsc",
+    "sbom": "npx @cyclonedx/cyclonedx-bom --omit dev --output-format json --output-file sbom.json"
+  },
+  "dependencies": {
+    "firebase-admin": "12.6.0",
+    "firebase-functions": "4.7.0"
+  },
+  "devDependencies": {
+    "jest": "29.7.0",
+    "typescript": "5.5.4"
+  }
+}

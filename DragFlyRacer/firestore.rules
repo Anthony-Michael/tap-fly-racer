@@ -1,0 +1,45 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Public read-only leaderboards: /leaderboards/{trackId}/daily-YYYYMMDD/{docId}
+    match /leaderboards/{trackId}/{dayCollection}/{docId} {
+      allow read: if dayCollection.matches('^daily-\\d{8}$');
+      allow write: if false; // only via Admin SDK (Cloud Functions)
+    }
+
+    // Nonce store (server-only). Two supported layouts:
+    // A) /nonces/{uid}/nonces/{nonceId}
+    match /nonces/{uid}/nonces/{nonceId} {
+      allow read: if false;
+      // Permit only custom-auth service calls; Admin SDK bypasses rules.
+      allow write: if request.auth != null && request.auth.token.firebase.sign_in_provider == "custom";
+    }
+    // B) /nonces/{uid}/{nonceId}
+    match /nonces/{uid}/{nonceId} {
+      allow read: if false;
+      allow write: if request.auth != null && request.auth.token.firebase.sign_in_provider == "custom";
+    }
+
+    // Moderation bans (server-only)
+    match /moderation/bans/{uid} {
+      allow read: if false;
+      allow write: if false;
+    }
+    // Alternative layout used by backend: /moderation/bans/users/{uid}
+    match /moderation/bans/users/{uid} {
+      allow read: if false;
+      allow write: if false;
+    }
+    // Optional fallback: /bans/{uid}
+    match /bans/{uid} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
