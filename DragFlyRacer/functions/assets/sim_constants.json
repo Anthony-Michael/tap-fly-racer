@@ -1,0 +1,12 @@
+{
+  "dtMs": 5,
+  "launchPerfectWindowMs": 25,
+  "launchGoodWindowMs": 75,
+  "afterburnerPerfectWindowMs": 50,
+  "afterburnerGoodWindowMs": 120,
+  "afterburnerDurationMs": 600,
+  "overheatThresholdMs": 1600,
+  "boostRingAccelBonus": 0.35,
+  "slowCloudAccelPenalty": 0.3,
+  "crosswindLateralPenalty": 0.2
+}

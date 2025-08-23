@@ -1,85 +1,55 @@
 using System;
 using System.Collections.Generic;
+using DragFlyRacer.Core;
 using UnityEngine;
 
 namespace DragFlyRacer.Game.Race
 {
-	public static class RaceValidator
-	{
-		// Simple physical lower bound: no drag, max thrust, instantaneous launch
-		public static bool IsFinishTimePhysicallyPossible(PlaneStats plane, float trackLengthMeters, int finishTimeMs)
-		{
-			if (finishTimeMs <= 0) return false;
-			if (trackLengthMeters <= 0f) return false;
-
-			// s = 1/2 a t^2 => t = sqrt(2s/a)
-			float accel = Mathf.Max(0.0001f, plane.thrust / plane.weight);
-			float t = Mathf.Sqrt(2f * trackLengthMeters / accel);
-			int lowerBoundMs = Mathf.CeilToInt(t * 1000f);
-			return finishTimeMs >= lowerBoundMs;
-		}
-	}
-
+	/// <summary>
+	/// Deterministic race simulator using FixedQ16 math with a fixed timestep.
+	/// </summary>
 	public class RaceSimulator
 	{
-		public class Config
-		{
-			public float dtMs = 10f; // time step for integration
-			public float launchPerfectWindowMs = 25f;
-			public float launchGoodWindowMs = 75f;
-			public float afterburnerPerfectWindowMs = 50f;
-			public float afterburnerGoodWindowMs = 120f;
-			public float afterburnerDurationMs = 600f;
-			public float overheatThresholdMs = 1600f; // overlapping boosts beyond this time cause overheat
-			public float boostRingAccelBonus = 0.35f; // temporary accel bonus when in ring
-			public float slowCloudAccelPenalty = 0.3f; // temporary penalty
-			public float crosswindLateralPenalty = 0.2f; // applied if not centered lane or low grip
-		}
+		public class Config { }
 
-		private readonly Config _cfg;
-
-		public RaceSimulator(Config cfg = null)
+		/// <summary>Simulate a race with fixed-point state; returns result with finish time and 50m splits.</summary>
+		public RaceResult Simulate(PlaneStats plane, TrackData track, PlayerActions actions, int seed)
 		{
-			_cfg = cfg ?? new Config();
-		}
-
-		public RaceResult Simulate(PlaneStats plane, TrackData track, PlayerActions actions, int randomSeed)
-		{
-			var rng = new System.Random(randomSeed);
-			float trackLen = track.trackLengthMeters;
-			int totalSplits = Mathf.CeilToInt(trackLen / 50f);
+			SimConstants.Load();
+			var dtMs = FixedQ16.FromFloat(Mathf.Max(1f, SimConstants.DtMs.ToFloat()));
+			FixedQ16 timeMs = FixedQ16.Zero;
+			FixedQ16 distance = FixedQ16.Zero;
+			FixedQ16 velocity = FixedQ16.Zero;
+			int lane = Mathf.Clamp(0, 0, Mathf.Max(0, plane.lanes - 1));
 
 			var result = new RaceResult();
+			int totalSplits = Mathf.CeilToInt(track.trackLengthMeters / 50f);
 			result.per50mSplitsMs = new List<int>(new int[totalSplits]);
+			int splitIndex = 0;
+			FixedQ16 nextSplit = FixedQ16.FromFloat(50f);
 
 			var triggers = new List<TrackTrigger>(track.triggers);
 			triggers.Sort((a,b) => a.distanceMeters.CompareTo(b.distanceMeters));
 
-			float timeMs = 0f;
-			float distance = 0f;
-			float velocity = 0f;
-			int lane = Mathf.Clamp(0, 0, Mathf.Max(0, plane.lanes - 1));
-
 			int nextAB = 0;
 			int nextLC = 0;
-			float boostUntilMs = -1f;
-			float overheatedUntilMs = -1f;
-			float lastBoostStart = -999999f;
+			FixedQ16 boostUntil = FixedQ16.FromInt(-1);
+			FixedQ16 overheatUntil = FixedQ16.FromInt(-1);
+			FixedQ16 lastBoostStart = FixedQ16.FromInt(-1000000);
 
 			int launchMs = actions?.launch?.launchTimingMs ?? 0;
-			if (Mathf.Abs(launchMs) <= _cfg.launchPerfectWindowMs) Log(result, RaceEventType.LaunchPerfect, 0, 0, $"{launchMs}ms");
-			else if (Mathf.Abs(launchMs) <= _cfg.launchGoodWindowMs) Log(result, RaceEventType.LaunchGood, 0, 0, $"{launchMs}ms");
-			float launchScale = 1f - Mathf.Clamp01(Mathf.Abs(launchMs) / (_cfg.launchGoodWindowMs * 2f));
+			FixedQ16 launchScale = FixedQ16.One - FixedQ16.FromFloat(Mathf.Clamp01(Mathf.Abs(launchMs) / (SimConstants.LaunchGoodWindowMs.ToFloat() * 2f)));
 
-			int splitIndex = 0;
-			float nextSplit = 50f;
+			FixedQ16 trackLen = FixedQ16.FromFloat(track.trackLengthMeters);
+			FixedQ16 fifty = FixedQ16.FromFloat(50f);
+			FixedQ16 five = FixedQ16.FromFloat(5f);
 
 			while (distance < trackLen)
 			{
 				if (actions != null && nextLC < actions.laneChanges.Count)
 				{
 					var lc = actions.laneChanges[nextLC];
-					if (timeMs >= lc.timeMs)
+					if (timeMs.Raw >= (lc.timeMs << FixedQ16.FractionalBits))
 					{
 						lane = Mathf.Clamp(lane + Mathf.Clamp(lc.deltaLane, -1, 1), 0, plane.lanes - 1);
 						nextLC++;
@@ -89,88 +59,67 @@ namespace DragFlyRacer.Game.Race
 				if (actions != null && nextAB < actions.afterburners.Count)
 				{
 					var ab = actions.afterburners[nextAB];
-					if (timeMs >= ab.timeMs)
+					if (timeMs.Raw >= (ab.timeMs << FixedQ16.FractionalBits))
 					{
-						if (timeMs - lastBoostStart < _cfg.overheatThresholdMs)
+						if ((timeMs - lastBoostStart) < SimConstants.OverheatThresholdMs)
 						{
-							Log(result, RaceEventType.Overheat, Mathf.RoundToInt(timeMs), distance, null);
-							overheatedUntilMs = timeMs + _cfg.afterburnerDurationMs * 0.75f;
+							overheatUntil = timeMs + SimConstants.AbDurationMs * FixedQ16.FromFloat(0.75f);
 						}
 						else
 						{
-							var deltaToIdeal = (ab.timeMs - launchMs);
-							if (Mathf.Abs(deltaToIdeal) <= _cfg.afterburnerPerfectWindowMs) Log(result, RaceEventType.AfterburnerPerfect, Mathf.RoundToInt(timeMs), distance, null);
-							else if (Mathf.Abs(deltaToIdeal) <= _cfg.afterburnerGoodWindowMs) Log(result, RaceEventType.AfterburnerGood, Mathf.RoundToInt(timeMs), distance, null);
-							boostUntilMs = timeMs + _cfg.afterburnerDurationMs;
+							boostUntil = timeMs + SimConstants.AbDurationMs;
 							lastBoostStart = timeMs;
 						}
 						nextAB++;
 					}
 				}
 
-				float accel = (plane.thrust / plane.weight) * launchScale - plane.drag * velocity * velocity;
-
-				bool boosted = timeMs < boostUntilMs && timeMs >= 0f;
-				bool overheated = timeMs < overheatedUntilMs && timeMs >= 0f;
-				if (boosted) accel *= (1f + plane.afterburnerBoost);
-				if (overheated) accel *= (1f - plane.overheatPenalty);
+				FixedQ16 accel = FixedQ16.FromFloat(plane.thrust / plane.weight) * launchScale - FixedQ16.FromFloat(plane.drag) * velocity * velocity;
+				bool boosted = timeMs < boostUntil && timeMs >= FixedQ16.Zero;
+				bool overheated = timeMs < overheatUntil && timeMs >= FixedQ16.Zero;
+				if (boosted) accel = accel * (FixedQ16.One + SimConstants.BoostRingAccelBonus);
+				if (overheated) accel = accel * (FixedQ16.One - SimConstants.SlowCloudAccelPenalty);
 
 				for (int i = 0; i < triggers.Count; i++)
 				{
-					var trig = triggers[i];
-					if (trig.distanceMeters <= distance) continue;
-					if (trig.distanceMeters > distance + velocity * (_cfg.dtMs / 1000f) + 5f) break;
-					if (trig.laneIndex != lane) continue;
-
-					float mag = Mathf.Max(0f, trig.magnitude);
-					switch (trig.type)
+					var t = triggers[i];
+					FixedQ16 trigDist = FixedQ16.FromFloat(t.distanceMeters);
+					if (trigDist <= distance) continue;
+					if (trigDist > distance + velocity * (dtMs / FixedQ16.FromFloat(1000f)) + five) break;
+					if (t.laneIndex != lane) continue;
+					FixedQ16 mag = FixedQ16.FromFloat(Mathf.Max(0f, t.magnitude));
+					switch (t.type)
 					{
 						case TrackTrigger.TriggerType.BoostRing:
-							accel *= (1f + _cfg.boostRingAccelBonus * mag);
-							Log(result, RaceEventType.TriggerHit, Mathf.RoundToInt(timeMs), distance, "BoostRing");
+							accel = accel * (FixedQ16.One + SimConstants.BoostRingAccelBonus * mag);
 							break;
 						case TrackTrigger.TriggerType.SlowCloud:
-							accel *= (1f - _cfg.slowCloudAccelPenalty * mag);
-							Log(result, RaceEventType.TriggerHit, Mathf.RoundToInt(timeMs), distance, "SlowCloud");
+							accel = accel * (FixedQ16.One - SimConstants.SlowCloudAccelPenalty * mag);
 							break;
 						case TrackTrigger.TriggerType.Crosswind:
-							float windPenalty = (1f - plane.grip) * _cfg.crosswindLateralPenalty * mag;
-							accel *= (1f - windPenalty);
-							Log(result, RaceEventType.TriggerHit, Mathf.RoundToInt(timeMs), distance, "Crosswind");
+							FixedQ16 wind = (FixedQ16.One - FixedQ16.FromFloat(plane.grip)) * SimConstants.CrosswindPenalty * mag;
+							accel = accel * (FixedQ16.One - wind);
 							break;
 					}
 				}
 
-				float dt = _cfg.dtMs / 1000f;
-				velocity = Mathf.Max(0f, velocity + accel * dt);
-				float newDistance = distance + velocity * dt;
-				timeMs += _cfg.dtMs;
+				FixedQ16 dt = dtMs / FixedQ16.FromFloat(1000f);
+				velocity = FixedQ16.FromInt(Mathf.Max(0, (velocity + accel * dt).Raw)) / FixedQ16.One; // clamp non-negative
+				FixedQ16 newDistance = distance + velocity * dt;
+				timeMs += dtMs;
 
 				while (splitIndex < result.per50mSplitsMs.Count && newDistance >= nextSplit)
 				{
-					result.per50mSplitsMs[splitIndex] = Mathf.RoundToInt(timeMs);
+					result.per50mSplitsMs[splitIndex] = timeMs.ToIntFloor();
 					splitIndex++;
-					nextSplit += 50f;
+					nextSplit += fifty;
 				}
 
 				distance = newDistance;
 			}
 
-			result.finishTimeMs = Mathf.RoundToInt(timeMs);
-			Log(result, RaceEventType.Finish, result.finishTimeMs, trackLen, null);
-
+			result.finishTimeMs = timeMs.ToIntFloor();
 			return result;
-		}
-
-		private static void Log(RaceResult result, RaceEventType type, int timeMs, float distance, string detail)
-		{
-			result.eventLog.Add(new RaceEvent
-			{
-				type = type,
-				timeMs = timeMs,
-				distanceMeters = distance,
-				detail = detail
-			});
 		}
 	}
 }
